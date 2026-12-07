@@ -557,6 +557,32 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 /// Reads the settings file at `path`, writing it with its defaults first
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
+/// Gives each option `profile` names the profile's value where neither
+/// the file nor the environment sets it; returns `key=value` for each one
+/// given. A key that is no option, or a value the option does not take,
+/// is passed over with a warning.
+fn apply_profile(opts: &mut [Opt], profile: &[(&str, &str)]) -> Vec<String> {
+    let mut given = Vec::new();
+    for &(key, value) in profile {
+        let Some(o) = opts.iter_mut().find(|o| o.def.key == key) else {
+            tracing::warn!("settings: hardware profile: unknown key `{key}`, ignored");
+            continue;
+        };
+        if o.env.is_some() || o.wanted.is_some() {
+            continue;
+        }
+        match parse(o.def, value) {
+            Some(Some(i)) => {
+                o.wanted = Some(i);
+                given.push(format!("{key}={}", o.def.choices[i].text));
+            }
+            Some(None) => {}
+            None => tracing::warn!("settings: hardware profile: `{value}` is not a value of {key}, ignored"),
+        }
+    }
+    given
+}
+
 /// Returns the explicitly requested output resolution `(width, height)` from
 /// `LARP_RESOLUTION` or `settings.ini`, or `None` when left at default.
 pub fn requested_resolution() -> Option<(u32, u32)> {
@@ -578,6 +604,16 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 pub fn load(path: PathBuf) {
+    load_with_profile(path, &[]);
+}
+
+/// [`load`], with `profile` (`key`, value) pairs, a hardware profile's
+/// picks for this PC, given to the options that neither the file nor the
+/// environment sets (absent, or `default`). For this run only: nothing of
+/// the profile is written to the file, any value the player sets (`F10`,
+/// `settings.ini`, `LARP_*`) wins, and the next start looks at the PC
+/// again.
+pub fn load_with_profile(path: PathBuf, profile: &[(&str, &str)]) {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -645,6 +681,13 @@ pub fn load(path: PathBuf) {
                 file::values(o.def)
             ),
         }
+    }
+    let from_profile = apply_profile(&mut opts, profile);
+    if !from_profile.is_empty() {
+        println!(
+            "settings       hardware profile for this run (not saved; a value set in F10 or the file wins): {}",
+            from_profile.join(", ")
+        );
     }
     for o in &mut opts {
         o.running = o.wanted;
@@ -1107,8 +1150,57 @@ mod tests {
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        Opt, Pick, State, applying, env, file, get, legacy_ui_size, menu, parse, put, state,
+        Opt, Pick, State, apply_profile, applying, env, file, get, legacy_ui_size, menu, parse, put,
+        state,
     };
+
+    fn fresh_opts() -> Vec<Opt> {
+        SETTINGS
+            .iter()
+            .map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+            .collect()
+    }
+
+    fn pick_text(opts: &[Opt], key: &str) -> Option<&'static str> {
+        let o = opts.iter().find(|o| o.def.key == key)?;
+        o.wanted.map(|i| o.def.choices[i].text)
+    }
+
+    #[test]
+    fn a_hardware_profile_fills_only_options_left_at_default() {
+        let mut opts = fresh_opts();
+        // The player chose quality; the environment fixes the texture detail.
+        let mode = opts.iter().position(|o| o.def.key == "upscaler_mode").unwrap();
+        opts[mode].wanted = parse(opts[mode].def, "quality").unwrap();
+        let detail = opts.iter().position(|o| o.def.key == "texture_detail").unwrap();
+        opts[detail].env = Some(("0".to_owned(), 0.0));
+
+        let given = apply_profile(
+            &mut opts,
+            &[
+                ("resolution", "1920x1080"),
+                ("upscaler_mode", "performance"),
+                ("texture_detail", "1 level down"),
+            ],
+        );
+
+        assert_eq!(given, ["resolution=1920x1080"]);
+        assert_eq!(pick_text(&opts, "resolution"), Some("1920x1080"));
+        assert_eq!(pick_text(&opts, "upscaler_mode"), Some("quality"));
+        assert_eq!(pick_text(&opts, "texture_detail"), None);
+    }
+
+    #[test]
+    fn a_hardware_profile_passes_over_unknown_keys_bad_values_and_default() {
+        let mut opts = fresh_opts();
+        let given = apply_profile(
+            &mut opts,
+            &[("no_such_key", "1"), ("resolution", "800x600"), ("upscaler_mode", "default")],
+        );
+        assert!(given.is_empty());
+        assert!(opts.iter().all(|o| o.wanted.is_none()));
+        assert!(apply_profile(&mut opts, &[]).is_empty());
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {

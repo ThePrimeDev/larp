@@ -166,6 +166,43 @@ pub fn recommend_for_hardware(hw: &HardwareInfo, forced_tier: Option<Tier>) -> H
     }
 }
 
+/// `[picture]` keys a launch takes from the hardware profile when the player
+/// left them at default: the ones that size what the card holds (output
+/// size, render size, streamed texture levels). Frame rate, frame generation
+/// and Reflex stay the player's and the title's.
+pub const LAUNCH_PROFILE_KEYS: &[&str] = &["resolution", "upscaler_mode", "texture_detail"];
+
+/// The `(key, value)` picks a launch gives options left at default
+/// ([`larp_hle::settings::load_with_profile`]), for this run only. None for
+/// `Ultra` (16 GiB+ cards with 32 GiB RAM keep the title's own values) or
+/// when no GPU was found.
+pub fn launch_profile(hw: &HardwareInfo, rec: &HardwareRecommendation) -> Vec<(&'static str, &'static str)> {
+    if !hw.gpu_detected || rec.tier == Tier::Ultra {
+        return Vec::new();
+    }
+    rec.picture_settings()
+        .into_iter()
+        .filter(|(k, v)| LAUNCH_PROFILE_KEYS.contains(k) && !v.eq_ignore_ascii_case("default"))
+        .collect()
+}
+
+/// Detects this PC (read-only DXGI, no D3D12 device) and returns the launch
+/// profile for it, after one `hardware` line in the run's log.
+pub fn detect_launch_profile() -> Vec<(&'static str, &'static str)> {
+    let hw = detect_hardware_dxgi();
+    let rec = recommend_for_hardware(&hw, None);
+    println!(
+        "hardware       {} ({}, {} MiB VRAM), {} MiB RAM, {} threads: {} profile",
+        hw.gpu_name,
+        hw.gpu_vendor.as_str(),
+        hw.vram_mib,
+        hw.ram_mib,
+        hw.cpu_threads,
+        if hw.gpu_detected { rec.tier.label() } else { "no" },
+    );
+    launch_profile(&hw, &rec)
+}
+
 /// Returns `true` when neither `settings.ini` nor `menu_style.ini` has custom managed options.
 pub fn is_unconfigured(settings_path: &Path) -> bool {
     let pic = larp_hle::settings::read_picture_values(settings_path);
@@ -422,6 +459,42 @@ mod tests {
 
     fn hw(name: &str, vendor: GpuVendor, vram_mib: u64, ram_mib: u64, cpu: usize) -> HardwareInfo {
         HardwareInfo { gpu_name: name.into(), gpu_vendor: vendor, vram_mib, ram_mib, cpu_threads: cpu, gpu_detected: true }
+    }
+
+    #[test]
+    fn launch_profile_lowers_output_and_render_size_on_8_gib_laptops_only_below_ultra() {
+        // RTX 3070 Ti Laptop GPU (8 GiB, DXGI reports 8,017 MiB) with 16 GB RAM (15.7 GiB usable).
+        let laptop = hw("NVIDIA GeForce RTX 3070 Ti Laptop GPU", GpuVendor::Nvidia, 8017, 16_088, 20);
+        let rec = recommend_for_hardware(&laptop, None);
+        assert_eq!(rec.tier, Tier::Mid);
+        assert_eq!(launch_profile(&laptop, &rec), [("resolution", "1920x1080"), ("upscaler_mode", "performance")]);
+
+        // A 6 GiB card also gets its streamed textures one level down.
+        let small = hw("NVIDIA GeForce RTX 3060 Laptop GPU", GpuVendor::Nvidia, 6144, 16_088, 12);
+        let rec = recommend_for_hardware(&small, None);
+        assert_eq!(
+            launch_profile(&small, &rec),
+            [("resolution", "1920x1080"), ("upscaler_mode", "performance"), ("texture_detail", "1 level down")]
+        );
+
+        // Ultra keeps the title's own values; an undetected GPU gets nothing.
+        let big = hw("NVIDIA GeForce RTX 4090", GpuVendor::Nvidia, 24_564, 65_384, 32);
+        assert!(launch_profile(&big, &recommend_for_hardware(&big, None)).is_empty());
+        let none = HardwareInfo { gpu_detected: false, ..hw("Unknown GPU", GpuVendor::Unknown, 0, 16_088, 8) };
+        assert!(launch_profile(&none, &recommend_for_hardware(&none, None)).is_empty());
+    }
+
+    #[test]
+    fn launch_profile_keys_are_tested_picture_settings_with_valid_values() {
+        for tier in [Tier::Low, Tier::Mid, Tier::High] {
+            let any = hw("GPU", GpuVendor::Nvidia, 8192, 16_088, 8);
+            for (k, v) in launch_profile(&any, &recommend_for_hardware(&any, Some(tier))) {
+                assert!(LAUNCH_PROFILE_KEYS.contains(&k));
+                let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == k).unwrap();
+                assert_eq!(def.page, larp_game::settings::Page::Picture, "{k}");
+                assert!(def.choices.iter().any(|c| c.text.eq_ignore_ascii_case(v)), "{k} = {v}");
+            }
+        }
     }
 
     #[test]

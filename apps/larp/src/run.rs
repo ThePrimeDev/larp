@@ -189,8 +189,10 @@ pub fn run(
     let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
-    // The settings file before the hooks that read it.
-    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // The settings file before the hooks that read it, with this PC's
+    // hardware profile for the picture options it leaves at default.
+    let profile = crate::autoconfig::detect_launch_profile();
+    larp_hle::settings::load_with_profile(larp_hle::runtime::title().settings_file(), &profile);
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if matches!(res, (3440, 1440) | (5120, 1440)) {
